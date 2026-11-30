@@ -1,4 +1,5 @@
 import ctypes
+from tkinter import messagebox, simpledialog
 
 import cv2
 import glfw
@@ -254,8 +255,19 @@ def open_camera(
     raise RuntimeError("カメラから最初のフレームを取得できませんでした")
 
 
-def main() -> None:
-    cap, img_w, img_h = open_camera(camera_index=1, req_width=1920, req_height=1080)
+def cam_main() -> None:
+    camera_index = simpledialog.askinteger(
+        title="カメラ",
+        prompt="カメラ番号(0～)を入力:",
+        minvalue=0,
+        initialvalue=0,
+    )
+    if camera_index is None:
+        return
+
+    cap, img_w, img_h = open_camera(
+        camera_index=camera_index, req_width=1920, req_height=1080
+    )
 
     if not glfw.init():
         cap.release()
@@ -326,6 +338,13 @@ def main() -> None:
         glDeleteProgram(program)
         glfw.terminate()
         cap.release()
+
+
+def main():
+    try:
+        cam_main()
+    except Exception as e:  # noqa: BLE001
+        messagebox.showerror("カメラ", str(e))
 
 
 if __name__ == "__main__":
