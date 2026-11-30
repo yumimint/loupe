@@ -1,4 +1,5 @@
 import ctypes
+import threading
 from tkinter import messagebox, simpledialog
 
 import cv2
@@ -26,15 +27,53 @@ in vec2 vTexCoord;
 out vec4 FragColor;
 
 uniform sampler2D uTexture;
+uniform bool uMirror;
 
 void main() {
+    float u = uMirror ? (1.0 - vTexCoord.x) : vTexCoord.x;
     // NumPy配列（左上原点）に合わせてY軸を反転してサンプリング
-    vec2 flippedTexCoord = vec2(vTexCoord.x, 1.0 - vTexCoord.y);
+    float v = 1.0 - vTexCoord.y;
     // OpenCVのBGR順データをフラグメントシェーダでRGB順へ変換
-    vec3 bgr = texture(uTexture, flippedTexCoord).rgb;
+    vec3 bgr = texture(uTexture, vec2(u, v)).rgb;
     FragColor = vec4(bgr.bgr, 1.0);
 }
 """
+
+
+class LatestFrameBuffer:
+    """スレッドセーフに最新フレームと連番IDを保持するバッファ。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._frame: np.ndarray | None = None
+        self._frame_id: int = 0
+
+    def push(self, frame: np.ndarray) -> None:
+        with self._lock:
+            self._frame = frame
+            self._frame_id += 1
+
+    def get_if_updated(self, last_id: int) -> tuple[np.ndarray | None, int]:
+        with self._lock:
+            if self._frame is None or self._frame_id == last_id:
+                return None, last_id
+            return self._frame, self._frame_id
+
+
+def camera_worker(
+    cap: cv2.VideoCapture,
+    expected_shape: tuple[int, int],
+    buffer: LatestFrameBuffer,
+    stop_event: threading.Event,
+) -> None:
+    """別スレッドで継続的にcap.read()を実行し、最新フレームを格納する。"""
+    while not stop_event.is_set():
+        ret, frame = cap.read()
+        if not ret or frame is None or frame.size == 0:
+            continue
+        if frame.shape[:2] != expected_shape:
+            continue
+        buffer.push(frame)
 
 
 def compute_aspect_viewport(
@@ -255,97 +294,136 @@ def open_camera(
     raise RuntimeError("カメラから最初のフレームを取得できませんでした")
 
 
-def cam_main() -> None:
-    camera_index = simpledialog.askinteger(
-        title="カメラ",
-        prompt="カメラ番号(0～)を入力:",
-        minvalue=0,
-        initialvalue=0,
-    )
-    if camera_index is None:
-        return
+class App:
+    title = "OpenCV Camera in OpenGL"
+    mirror_enabled = False
 
-    cap, img_w, img_h = open_camera(
-        camera_index=camera_index, req_width=1920, req_height=1080
-    )
+    def run(self):
+        try:
+            self.main()
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror(self.title, str(e))
 
-    if not glfw.init():
-        cap.release()
-        raise RuntimeError("GLFWの初期化に失敗しました")
+    def create_window(self):
+        if not glfw.init():
+            raise RuntimeError("GLFWの初期化に失敗しました")
 
-    glfw.window_hint(glfw.CONTEXT_VERSION_MAJOR, 3)
-    glfw.window_hint(glfw.CONTEXT_VERSION_MINOR, 3)
-    glfw.window_hint(glfw.OPENGL_PROFILE, glfw.OPENGL_CORE_PROFILE)
-    glfw.window_hint(glfw.OPENGL_FORWARD_COMPAT, True)
+        monitors = glfw.get_monitors()
+        monitor_index = 0
+        if len(monitors) > 1:
+            last = len(monitors) - 1
+            monitor_index = (
+                simpledialog.askinteger(
+                    title=self.title,
+                    prompt=f"モニタ番号(0～{last})を入力:",
+                    minvalue=0,
+                    maxvalue=last,
+                    initialvalue=0,
+                )
+                or 0
+            )
 
-    monitor = glfw.get_primary_monitor()
-    mode = glfw.get_video_mode(monitor)
-    xpos, ypos = glfw.get_monitor_pos(monitor)
+        monitor = monitors[monitor_index]
+        # monitor = glfw.get_primary_monitor()
 
-    glfw.window_hint(glfw.DECORATED, glfw.FALSE)
-    glfw.window_hint(glfw.RESIZABLE, glfw.FALSE)
-    window = glfw.create_window(
-        mode.size.width,
-        mode.size.height,
-        "OpenCV Camera in OpenGL (BGR Shader)",
-        None,
-        None,
-    )
-    if not window:
-        glfw.terminate()
-        cap.release()
-        raise RuntimeError("ウィンドウの作成に失敗しました")
+        glfw.window_hint(glfw.DECORATED, glfw.FALSE)
+        glfw.window_hint(glfw.RESIZABLE, glfw.FALSE)
+        glfw.window_hint(glfw.CONTEXT_VERSION_MAJOR, 3)
+        glfw.window_hint(glfw.CONTEXT_VERSION_MINOR, 3)
+        glfw.window_hint(glfw.OPENGL_PROFILE, glfw.OPENGL_CORE_PROFILE)
+        glfw.window_hint(glfw.OPENGL_FORWARD_COMPAT, True)
 
-    glfw.set_window_pos(window, xpos, ypos)
-    glfw.make_context_current(window)
-    glfw.swap_interval(1)
+        mode = glfw.get_video_mode(monitor)
+        xpos, ypos = glfw.get_monitor_pos(monitor)
 
-    program = create_shader_program()
-    quad = FullscreenQuad()
-    uploader = FastCoreTextureUploader(img_w, img_h)
+        window = glfw.create_window(
+            mode.size.width,
+            mode.size.height,
+            self.title,
+            None,
+            None,
+        )
+        if not window:
+            glfw.terminate()
+            raise RuntimeError("ウィンドウの作成に失敗しました")
 
-    fb_w, fb_h = glfw.get_framebuffer_size(window)
-    glViewport(0, 0, fb_w, fb_h)
-    glClearColor(0.08, 0.08, 0.08, 1.0)
+        glfw.set_window_pos(window, xpos, ypos)
 
-    vp_x, vp_y, vp_w, vp_h = compute_aspect_viewport(fb_w, fb_h, img_w, img_h)
-    glViewport(vp_x, vp_y, vp_w, vp_h)
+        glfw.make_context_current(window)
+        glfw.swap_interval(1)
+        glfw.set_key_callback(window, self.on_key)
 
-    try:
-        while not glfw.window_should_close(window):
-            glfw.poll_events()
-            # Escキーで終了
-            if glfw.get_key(window, glfw.KEY_ESCAPE) == glfw.PRESS:
-                glfw.set_window_should_close(window, True)
+        self.window = window
+        return monitor
 
-            ret, frame = cap.read()
-            if ret and frame is not None and frame.shape[:2] == (img_h, img_w):
-                uploader.update(frame)
+    def on_key(self, win, key: int, _scancode: int, action: int, _mods: int) -> None:
+        if key == glfw.KEY_ESCAPE and action == glfw.PRESS:
+            glfw.set_window_should_close(win, True)
 
-            glClear(GL_COLOR_BUFFER_BIT)
+        if key == glfw.KEY_M and action == glfw.PRESS:
+            self.mirror_enabled = not self.mirror_enabled
 
-            glUseProgram(program)
-            glActiveTexture(GL_TEXTURE0)
-            glBindTexture(GL_TEXTURE_2D, uploader.tex_id)
-            quad.draw()
-            glBindTexture(GL_TEXTURE_2D, 0)
-            glUseProgram(0)
+    def main(self):
+        camera_index = simpledialog.askinteger(
+            title=self.title,
+            prompt="カメラ番号(0～)を入力:",
+            minvalue=0,
+            initialvalue=0,
+        )
+        if camera_index is None:
+            return
+        cap, img_w, img_h = open_camera(camera_index, 1920, 1080)
+        # messagebox.showinfo(self.title, f"{img_w}x{img_h}")
 
-            glfw.swap_buffers(window)
-    finally:
-        uploader.release()
-        quad.release()
-        glDeleteProgram(program)
-        glfw.terminate()
-        cap.release()
+        self.create_window()
+
+        glClearColor(0.08, 0.08, 0.08, 1.0)
+        fb_w, fb_h = glfw.get_framebuffer_size(self.window)
+        glViewport(*compute_aspect_viewport(fb_w, fb_h, img_w, img_h))
+
+        program = create_shader_program()
+        mirror_loc = glGetUniformLocation(program, "uMirror")
+        quad = FullscreenQuad()
+        uploader = FastCoreTextureUploader(img_w, img_h)
+
+        frame_buffer = LatestFrameBuffer()
+        stop_event = threading.Event()
+        worker_thread = threading.Thread(
+            target=camera_worker,
+            args=(cap, (img_h, img_w), frame_buffer, stop_event),
+            daemon=True,
+        )
+        worker_thread.start()
+
+        last_frame_id = 0
+
+        try:
+            while not glfw.window_should_close(self.window):
+                glfw.poll_events()
+
+                frame, last_frame_id = frame_buffer.get_if_updated(last_frame_id)
+                if frame is not None:
+                    uploader.update(frame)
+
+                glClear(GL_COLOR_BUFFER_BIT)
+                glUseProgram(program)
+                if mirror_loc != -1:
+                    glUniform1i(mirror_loc, 1 if self.mirror_enabled else 0)
+                glActiveTexture(GL_TEXTURE0)
+                glBindTexture(GL_TEXTURE_2D, uploader.tex_id)
+                quad.draw()
+                glBindTexture(GL_TEXTURE_2D, 0)
+                glUseProgram(0)
+                glfw.swap_buffers(self.window)
+        finally:
+            stop_event.set()
+            worker_thread.join(timeout=2.0)
+            uploader.release()
+            quad.release()
+            glDeleteProgram(program)
+            glfw.terminate()
+            cap.release()
 
 
 def main():
-    try:
-        cam_main()
-    except Exception as e:  # noqa: BLE001
-        messagebox.showerror("カメラ", str(e))
-
-
-if __name__ == "__main__":
-    main()
+    App().run()
