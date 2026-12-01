@@ -151,8 +151,8 @@ class FastCoreTextureUploader:
         )
 
         curr_pbo = self.pbo_ids[self.index]
-        next_pbo = self.pbo_ids[(self.index + 1) % 2]
-        self.index = (self.index + 1) % 2
+        self.index ^= 1
+        next_pbo = self.pbo_ids[self.index]
 
         glBindTexture(GL_TEXTURE_2D, self.tex_id)
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
@@ -352,11 +352,12 @@ class App:
         glfw.make_context_current(window)
         glfw.swap_interval(1)
         glfw.set_key_callback(window, self.on_key)
+        glfw.set_input_mode(window, glfw.CURSOR, glfw.CURSOR_HIDDEN)
 
         self.window = window
-        return monitor
+        return window
 
-    def on_key(self, win, key: int, _scancode: int, action: int, _mods: int) -> None:
+    def on_key(self, win: ctypes._Pointer[glfw._GLFWwindow], key: int, _scancode: int, action: int, _mods: int) -> None:
         if key == glfw.KEY_ESCAPE and action == glfw.PRESS:
             glfw.set_window_should_close(win, True)
 
