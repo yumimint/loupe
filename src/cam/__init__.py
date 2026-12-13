@@ -654,7 +654,7 @@ class App:
                 glClear(GL_COLOR_BUFFER_BIT)
                 quad.draw(uploader.tex_id, self.mirror_enabled)
 
-                draw_text(f"cam #{camera_index} {img_w} x {img_h}", 16, fb_h - 64)
+                draw_text(f"cam #{camera_index} {img_w} x {img_h} {last_frame_id}", 16, fb_h - 64)
 
                 # imguiのレンダリング
                 # imgui.render()
