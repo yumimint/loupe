@@ -1,6 +1,7 @@
 import collections
 import ctypes
 import threading
+import time
 from tkinter import messagebox, simpledialog
 
 import cv2
@@ -495,6 +496,7 @@ class App:
     title = "OpenCV Camera in OpenGL"
     mirror_enabled = False
     copy = False
+    capture = False
 
     def run(self):
         try:
@@ -561,7 +563,7 @@ class App:
         key: int,
         _scancode: int,
         action: int,
-        _mods: int,
+        mods: int,
     ) -> None:
         if key == glfw.KEY_ESCAPE and action == glfw.PRESS:
             glfw.set_window_should_close(win, True)
@@ -570,7 +572,10 @@ class App:
             self.mirror_enabled = not self.mirror_enabled
 
         if key == glfw.KEY_SPACE and action == glfw.PRESS:
-            self.copy = True
+            if mods & glfw.MOD_CONTROL:
+                self.capture = True
+            else:
+                self.copy = True
 
     def get_cam(self) -> tuple[int, cv2.VideoCapture, int, int] | None:
         while True:
@@ -609,6 +614,9 @@ class App:
         def draw_text(s: str, x: int, y: int):
             txrender(s, x + 1, y + 1, 1, (0, 0, 0))
             txrender(s, x, y, 1, (0, 1, 0))
+
+        Notice = collections.namedtuple("Notice", "text expiry")
+        notification: collections.deque[Notice] = collections.deque()
 
         frame_buffer = LatestFrameBuffer()
         stop_event = threading.Event()
@@ -650,17 +658,35 @@ class App:
                         pim = Image.fromarray(im)
                         pyperclipimg.copy(pim)
                         del pim, im
+                        notification.append(
+                            Notice("Frame has been copied.", time.time() + 3)
+                        )
+                    if self.capture:
+                        self.capture = False
+                        name = f"{int(time.time())}.jpg"
+                        cv2.imwrite(name, frame)
+                        notification.append(Notice(f"{name} saved.", time.time() + 3))
 
                 glClear(GL_COLOR_BUFFER_BIT)
                 quad.draw(uploader.tex_id, self.mirror_enabled)
 
-                draw_text(f"cam #{camera_index} {img_w} x {img_h} {last_frame_id}", 16, fb_h - 64)
+                draw_text(
+                    f"cam #{camera_index} {img_w} x {img_h} {last_frame_id}",
+                    16,
+                    fb_h - 64,
+                )
+                for i, item in enumerate(notification):
+                    draw_text(item.text, 16, 16 + i * 24)
 
                 # imguiのレンダリング
                 # imgui.render()
                 # impl.render(imgui.get_draw_data())
 
                 glfw.swap_buffers(self.window)
+
+                now = time.time()
+                while notification and now >= notification[0].expiry:
+                    notification.popleft()
 
         finally:
             stop_event.set()
