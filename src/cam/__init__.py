@@ -221,14 +221,8 @@ class FullscreenQuad:
         glBindBuffer(GL_ARRAY_BUFFER, 0)
         glBindVertexArray(0)
 
-        glUseProgram(self.program)
-        if self.mirror_loc != -1:
-            glUniform1i(self.mirror_loc, 0)
-        glUseProgram(0)
-
     def draw(self, tex_id: int, mirror_enabled: bool) -> None:
         glUseProgram(self.program)
-        # if self.mirror_loc != -1:
         glUniform1i(self.mirror_loc, 1 if mirror_enabled else 0)
         glActiveTexture(GL_TEXTURE0)
         glBindTexture(GL_TEXTURE_2D, tex_id)
