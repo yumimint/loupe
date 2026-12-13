@@ -6,6 +6,7 @@ from tkinter import messagebox, simpledialog
 import cv2
 import glfw
 import numpy as np
+import pyperclipimg
 from OpenGL.GL import *
 from OpenGL.GL import shaders
 from PIL import Image, ImageDraw, ImageFont
@@ -493,6 +494,7 @@ void main() {
 class App:
     title = "OpenCV Camera in OpenGL"
     mirror_enabled = False
+    copy = False
 
     def run(self):
         try:
@@ -567,6 +569,9 @@ class App:
         if key == glfw.KEY_M and action == glfw.PRESS:
             self.mirror_enabled = not self.mirror_enabled
 
+        if key == glfw.KEY_SPACE and action == glfw.PRESS:
+            self.copy = True
+
     def get_cam(self) -> tuple[int, cv2.VideoCapture, int, int] | None:
         while True:
             camera_index = simpledialog.askinteger(
@@ -639,6 +644,12 @@ class App:
                 frame, last_frame_id = frame_buffer.get_if_updated(last_frame_id)
                 if frame is not None:
                     uploader.update(frame)
+                    if self.copy:
+                        self.copy = False
+                        im = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                        pim = Image.fromarray(im)
+                        pyperclipimg.copy(pim)
+                        del pim, im
 
                 glClear(GL_COLOR_BUFFER_BIT)
                 quad.draw(uploader.tex_id, self.mirror_enabled)
