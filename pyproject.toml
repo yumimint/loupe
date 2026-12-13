@@ -12,6 +12,7 @@ dependencies = [
     "opencv-python>=5.1.0.95",
     "pillow>=13.0.0",
     "pyopengl>=3.1.10",
+    "pyperclipimg>=0.2.0",
 ]
 
 [project.gui-scripts]
