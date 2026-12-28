@@ -1,5 +1,6 @@
 import collections
 import ctypes
+import os
 import sys
 import threading
 import time
@@ -744,69 +745,62 @@ class App:
     def main(self):
         if not glfw.init():
             raise RuntimeError("GLFWの初期化に失敗しました")
-        selection = self.get_cam_and_monitor(glfw.get_monitors())
-        if not selection:
-            glfw.terminate()
-            return
-        camera, cap, img_w, img_h, monitor = selection
-        # オーバーレイ表示用フォントはASCIIのみ対応
-        camera_name = camera.name.encode("ascii", "ignore").decode().strip()
+
+        cap = None
+        quad = None
+        uploader = None
+        txrender = None
+        stop_event = None
+        worker_thread = None
         try:
+            selection = self.get_cam_and_monitor(glfw.get_monitors())
+            if not selection:
+                return
+            camera, cap, img_w, img_h, monitor = selection
+            # オーバーレイ表示用フォントはASCIIのみ対応
+            camera_name = camera.name.encode("ascii", "ignore").decode().strip()
             self.create_window(monitor)
-        except Exception:
-            cap.release()
-            raise
 
-        glClearColor(0.08, 0.08, 0.08, 1.0)
-        fb_w, fb_h = glfw.get_framebuffer_size(self.window)
-        glViewport(*compute_aspect_viewport(fb_w, fb_h, img_w, img_h))
+            glClearColor(0.08, 0.08, 0.08, 1.0)
+            fb_w, fb_h = glfw.get_framebuffer_size(self.window)
+            glViewport(*compute_aspect_viewport(fb_w, fb_h, img_w, img_h))
 
-        quad = FullscreenQuad()
-        uploader = FastCoreTextureUploader(img_w, img_h)
-        txrender = TextRenderer(fb_w, fb_h)
+            quad = FullscreenQuad()
+            uploader = FastCoreTextureUploader(img_w, img_h)
+            txrender = TextRenderer(fb_w, fb_h)
 
-        def draw_text(s: str, x: int, y: int, color=(0, 1, 0)):
-            txrender(s, x + 1, y + 1, 1, (0, 0, 0))
-            txrender(s, x, y, 1, color)
+            def draw_text(s: str, x: int, y: int, color=(0, 1, 0)):
+                txrender(s, x + 1, y + 1, 1, (0, 0, 0))
+                txrender(s, x, y, 1, color)
 
-        Notice = collections.namedtuple(
-            "Notice", "text expiry color", defaults=[(0, 1, 0)]
-        )
-        notification: collections.deque[Notice] = collections.deque()
+            Notice = collections.namedtuple(
+                "Notice", "text expiry color", defaults=[(0, 1, 0)]
+            )
+            notification: collections.deque[Notice] = collections.deque()
 
-        frame_buffer = LatestFrameBuffer()
-        stop_event = threading.Event()
-        disconnect_event = threading.Event()
-        worker_thread = threading.Thread(
-            target=camera_worker,
-            args=(cap, (img_h, img_w), frame_buffer, stop_event, disconnect_event),
-            daemon=True,
-        )
-        worker_thread.start()
+            def notify(text, color=(0, 1, 0)):
+                notification.append(Notice(text, time.time() + 3, color))
 
-        last_frame_id = 0
-        last_frame_at = time.time()
-        disconnect_notified = False
+            frame_buffer = LatestFrameBuffer()
+            stop_event = threading.Event()
+            disconnect_event = threading.Event()
+            worker_thread = threading.Thread(
+                target=camera_worker,
+                args=(cap, (img_h, img_w), frame_buffer, stop_event, disconnect_event),
+                daemon=True,
+            )
+            worker_thread.start()
 
-        # imgui.create_context()
-        # impl = GlfwRenderer(self.window)
+            last_frame_id = 0
+            last_frame_at = time.time()
+            disconnect_notified = False
 
-        # 文字の背景透過のためにアルファブレンドを有効化
-        glEnable(GL_BLEND)
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+            # 文字の背景透過のためにアルファブレンドを有効化
+            glEnable(GL_BLEND)
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
 
-        try:
             while not glfw.window_should_close(self.window):
                 glfw.poll_events()
-                # impl.process_inputs()
-
-                # imgui.new_frame()
-                # imgui.begin("Debug Info")
-                # imgui.text(f"FPS: {imgui.get_io().framerate:.1f}")
-                # imgui.text(f"Mouse: {imgui.get_io().mouse_pos.x:.0f}, {imgui.get_io().mouse_pos.y:.0f}")
-                # imgui.text(f"Window: {imgui.get_io().display_size.x:.0f} x {imgui.get_io().display_size.y:.0f}")
-                # imgui.text(f"camera: {img_w:d} x {img_h:d}")
-                # imgui.end()
 
                 frame, last_frame_id = frame_buffer.get_if_updated(last_frame_id)
                 if frame is not None:
@@ -814,18 +808,28 @@ class App:
                     uploader.update(frame)
                     if self.copy:
                         self.copy = False
-                        im = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                        pim = Image.fromarray(im)
-                        pyperclipimg.copy(pim)
-                        del pim, im
-                        notification.append(
-                            Notice("Frame has been copied.", time.time() + 3)
-                        )
+                        try:
+                            im = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                            pyperclipimg.copy(Image.fromarray(im))
+                        except Exception:  # noqa: BLE001
+                            notify("Copy failed.", (1, 0.8, 0))
+                        else:
+                            notify("Frame has been copied.")
                     if self.capture:
                         self.capture = False
-                        name = f"{int(time.time())}.jpg"
-                        cv2.imwrite(name, frame)
-                        notification.append(Notice(f"{name} saved.", time.time() + 3))
+                        stamp = int(time.time() * 1000)
+                        name = f"{stamp}.jpg"
+                        while os.path.exists(name):
+                            stamp += 1
+                            name = f"{stamp}.jpg"
+                        try:
+                            saved = cv2.imwrite(name, frame)
+                        except Exception:  # noqa: BLE001
+                            saved = False
+                        if saved:
+                            notify(f"{name} saved.")
+                        else:
+                            notify("Save failed.", (1, 0.8, 0))
 
                 # カメラ切断の検知（読み取り失敗の継続、または
                 # cap.read()が戻らずフレームが止まった場合）
@@ -840,6 +844,10 @@ class App:
                             (1, 0.2, 0.2),
                         )
                     )
+                if disconnect_notified:
+                    # 切断中のコピー・保存要求は残さない。
+                    self.copy = False
+                    self.capture = False
 
                 glClear(GL_COLOR_BUFFER_BIT)
                 quad.draw(uploader.tex_id, self.mirror_enabled)
@@ -852,25 +860,23 @@ class App:
                 for i, item in enumerate(notification):
                     draw_text(item.text, 16, 16 + i * 24, item.color)
 
-                # imguiのレンダリング
-                # imgui.render()
-                # impl.render(imgui.get_draw_data())
-
                 glfw.swap_buffers(self.window)
 
                 now = time.time()
                 notification = collections.deque(
                     item for item in notification if now < item.expiry
                 )
-
         finally:
-            stop_event.set()
-            worker_thread.join(timeout=2.0)
-            uploader.release()
-            quad.release()
-            txrender.release()
+            if stop_event is not None:
+                stop_event.set()
+            if worker_thread is not None:
+                worker_thread.join(timeout=2.0)
+            for obj in (uploader, quad, txrender):
+                if obj is not None:
+                    obj.release()
             glfw.terminate()
-            cap.release()
+            if cap is not None:
+                cap.release()
 
 
 def main():
