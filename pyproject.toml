@@ -8,6 +8,7 @@ authors = [
 ]
 requires-python = ">=3.15"
 dependencies = [
+    "cv2-enumerate-cameras>=1.4.0",
     "glfw>=2.11.0",
     "opencv-python>=5.1.0.95",
     "pillow>=13.0.0",
