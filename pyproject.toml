@@ -1,7 +1,7 @@
 [project]
 name = "cam"
 version = "0.1.0"
-description = "Add your description here"
+description = "Webカメラ映像をOpenGLで全画面表示するビューアー"
 readme = "README.md"
 authors = [
     { name = "yumimint", email = "82876715+yumimint@users.noreply.github.com" }
