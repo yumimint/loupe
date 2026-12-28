@@ -1,5 +1,6 @@
 import collections
 import ctypes
+import os
 import sys
 import threading
 import time
@@ -41,14 +42,30 @@ def camera_worker(
     expected_shape: tuple[int, int],
     buffer: LatestFrameBuffer,
     stop_event: threading.Event,
+    disconnect_event: threading.Event,
 ) -> None:
-    """別スレッドで継続的にcap.read()を実行し、最新フレームを格納する。"""
+    """別スレッドで継続的にcap.read()を実行し、最新フレームを格納する。
+
+    読み取り失敗が続いたらカメラ切断とみなし、disconnect_eventを
+    セットして終了する（一時的な失敗では切断扱いにしない）。
+    """
+    failures = 0
     while not stop_event.is_set():
         ret, frame = cap.read()
-        if not ret or frame is None or frame.size == 0:
+        if (
+            not ret
+            or frame is None
+            or frame.size == 0
+            or frame.shape[:2] != expected_shape
+        ):
+            failures += 1
+            if failures >= 30:
+                disconnect_event.set()
+                return
+            # 切断時に高速ループでCPUを回し続けないようにする。
+            stop_event.wait(0.1)
             continue
-        if frame.shape[:2] != expected_shape:
-            continue
+        failures = 0
         buffer.push(frame)
 
 
@@ -302,45 +319,71 @@ def list_cameras() -> list[CameraInfo]:
     return unique
 
 
-def choose_camera(cameras: list[CameraInfo], title: str) -> CameraInfo | None:
-    """カメラ一覧から1つ選ぶダイアログを表示する。キャンセル時はNone。"""
+def choose_camera_and_monitor(
+    cameras: list[CameraInfo],
+    monitor_labels: list[str],
+    title: str,
+    initial_camera: int = 0,
+    initial_monitor: int = 0,
+) -> tuple[int, int] | None:
+    """カメラとモニタを選ぶダイアログを表示する。
+
+    戻り値は (カメラの添字, モニタの添字)。キャンセル時はNone。
+    """
     root = tk.Tk()
     root.withdraw()
     dialog = tk.Toplevel(root)
     dialog.title(title)
     dialog.resizable(False, False)
 
-    tk.Label(dialog, text="カメラを選択してください:").pack(
-        anchor="w", padx=12, pady=(12, 4)
-    )
-    listbox = tk.Listbox(dialog, width=56, height=min(len(cameras), 10))
+    def add_listbox(label_text, labels, initial):
+        tk.Label(dialog, text=label_text).pack(anchor="w", padx=12, pady=(12, 4))
+        # exportselection=Falseにしないと、片方のリストボックスを
+        # 選択したときにもう片方の選択が解除されてしまう。
+        listbox = tk.Listbox(
+            dialog, width=56, height=min(len(labels), 10), exportselection=False
+        )
+        for label in labels:
+            listbox.insert(tk.END, label)
+        listbox.selection_set(initial)
+        listbox.see(initial)
+        listbox.pack(padx=12, pady=4)
+        return listbox
+
+    camera_labels = []
     for camera in cameras:
         label = f"{camera.index}: {camera.name}"
         if camera.vid is not None and camera.pid is not None:
             label += f" ({camera.vid:04X}:{camera.pid:04X})"
-        listbox.insert(tk.END, label)
-    listbox.selection_set(0)
-    listbox.pack(padx=12, pady=4)
-    listbox.focus_set()
+        camera_labels.append(label)
 
-    result: list[CameraInfo] = []
+    camera_listbox = add_listbox(
+        "カメラを選択してください:", camera_labels, initial_camera
+    )
+    monitor_listbox = add_listbox(
+        "モニタを選択してください:", monitor_labels, initial_monitor
+    )
+    camera_listbox.focus_set()
+
+    result: list[tuple[int, int]] = []
 
     def on_ok(_event=None):
-        selection = listbox.curselection()
-        if selection:
-            result.append(cameras[selection[0]])
+        camera_selection = camera_listbox.curselection() or (initial_camera,)
+        monitor_selection = monitor_listbox.curselection() or (initial_monitor,)
+        result.append((camera_selection[0], monitor_selection[0]))
         dialog.destroy()
 
     def on_cancel(_event=None):
         dialog.destroy()
 
     buttons = tk.Frame(dialog)
-    buttons.pack(pady=(4, 12))
+    buttons.pack(pady=(12, 12))
     tk.Button(buttons, text="OK", width=10, command=on_ok).pack(side="left", padx=4)
     tk.Button(buttons, text="キャンセル", width=10, command=on_cancel).pack(
         side="left", padx=4
     )
-    listbox.bind("<Double-Button-1>", on_ok)
+    camera_listbox.bind("<Double-Button-1>", on_ok)
+    monitor_listbox.bind("<Double-Button-1>", on_ok)
     dialog.bind("<Return>", on_ok)
     dialog.bind("<Escape>", on_cancel)
     dialog.protocol("WM_DELETE_WINDOW", on_cancel)
@@ -573,7 +616,7 @@ void main() {
 
 
 class App:
-    title = "OpenCV Camera in OpenGL"
+    title = "loupe"
     mirror_enabled = False
     copy = False
     capture = False
@@ -584,27 +627,7 @@ class App:
         except Exception as e:  # noqa: BLE001
             messagebox.showerror(self.title, str(e))
 
-    def create_window(self):
-        if not glfw.init():
-            raise RuntimeError("GLFWの初期化に失敗しました")
-
-        monitors = glfw.get_monitors()
-        monitor_index = 0
-        if len(monitors) > 1:
-            last = len(monitors) - 1
-            monitor_index = (
-                simpledialog.askinteger(
-                    title=self.title,
-                    prompt=f"モニタ番号(0～{last})を入力:",
-                    minvalue=0,
-                    maxvalue=last,
-                    initialvalue=0,
-                )
-                or 0
-            )
-
-        monitor = monitors[monitor_index]
-        # monitor = glfw.get_primary_monitor()
+    def create_window(self, monitor):
 
         glfw.window_hint(glfw.DECORATED, glfw.FALSE)
         glfw.window_hint(glfw.RESIZABLE, glfw.FALSE)
@@ -657,7 +680,9 @@ class App:
             else:
                 self.copy = True
 
-    def get_cam(self) -> tuple[CameraInfo, cv2.VideoCapture, int, int] | None:
+    def get_cam_and_monitor(
+        self, monitors
+    ) -> tuple[CameraInfo, cv2.VideoCapture, int, int, object] | None:
         cameras = list_cameras()
         if not cameras:
             # 列挙できなかった場合は従来どおり番号を手入力する。
@@ -680,96 +705,149 @@ class App:
                 )
             ]
 
+        monitor_labels = []
+        for i, monitor in enumerate(monitors):
+            name = glfw.get_monitor_name(monitor)
+            if isinstance(name, bytes):
+                name = name.decode(errors="replace")
+            mode = glfw.get_video_mode(monitor)
+            xpos, ypos = glfw.get_monitor_pos(monitor)
+            monitor_labels.append(
+                f"{i}: {name} {mode.size.width} x {mode.size.height} @ ({xpos}, {ypos})"
+            )
+
+        camera_choice = 0
+        monitor_choice = 0
         while True:
-            if len(cameras) == 1:
-                camera = cameras[0]
-            else:
-                camera = choose_camera(cameras, self.title)
-                if camera is None:
+            if len(cameras) > 1 or len(monitors) > 1:
+                selection = choose_camera_and_monitor(
+                    cameras,
+                    monitor_labels,
+                    self.title,
+                    camera_choice,
+                    monitor_choice,
+                )
+                if selection is None:
                     return None
+                camera_choice, monitor_choice = selection
+            camera = cameras[camera_choice]
             try:
                 cap, img_w, img_h = open_camera(
                     camera.index, 1920, 1080, camera.backend
                 )
             except RuntimeError as e:
                 messagebox.showerror(self.title, str(e))
-                if len(cameras) == 1:
+                if len(cameras) == 1 and len(monitors) == 1:
                     return None
                 continue
-            return camera, cap, img_w, img_h
+            return camera, cap, img_w, img_h, monitors[monitor_choice]
 
     def main(self):
-        cam = self.get_cam()
-        if not cam:
-            return
-        camera, cap, img_w, img_h = cam
-        # オーバーレイ表示用フォントはASCIIのみ対応
-        camera_name = camera.name.encode("ascii", "ignore").decode().strip()
-        self.create_window()
+        if not glfw.init():
+            raise RuntimeError("GLFWの初期化に失敗しました")
 
-        glClearColor(0.08, 0.08, 0.08, 1.0)
-        fb_w, fb_h = glfw.get_framebuffer_size(self.window)
-        glViewport(*compute_aspect_viewport(fb_w, fb_h, img_w, img_h))
-
-        quad = FullscreenQuad()
-        uploader = FastCoreTextureUploader(img_w, img_h)
-        txrender = TextRenderer(fb_w, fb_h)
-
-        def draw_text(s: str, x: int, y: int):
-            txrender(s, x + 1, y + 1, 1, (0, 0, 0))
-            txrender(s, x, y, 1, (0, 1, 0))
-
-        Notice = collections.namedtuple("Notice", "text expiry")
-        notification: collections.deque[Notice] = collections.deque()
-
-        frame_buffer = LatestFrameBuffer()
-        stop_event = threading.Event()
-        worker_thread = threading.Thread(
-            target=camera_worker,
-            args=(cap, (img_h, img_w), frame_buffer, stop_event),
-            daemon=True,
-        )
-        worker_thread.start()
-
-        last_frame_id = 0
-
-        # imgui.create_context()
-        # impl = GlfwRenderer(self.window)
-
-        # 文字の背景透過のためにアルファブレンドを有効化
-        glEnable(GL_BLEND)
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
-
+        cap = None
+        quad = None
+        uploader = None
+        txrender = None
+        stop_event = None
+        worker_thread = None
         try:
+            selection = self.get_cam_and_monitor(glfw.get_monitors())
+            if not selection:
+                return
+            camera, cap, img_w, img_h, monitor = selection
+            # オーバーレイ表示用フォントはASCIIのみ対応
+            camera_name = camera.name.encode("ascii", "ignore").decode().strip()
+            self.create_window(monitor)
+
+            glClearColor(0.08, 0.08, 0.08, 1.0)
+            fb_w, fb_h = glfw.get_framebuffer_size(self.window)
+            glViewport(*compute_aspect_viewport(fb_w, fb_h, img_w, img_h))
+
+            quad = FullscreenQuad()
+            uploader = FastCoreTextureUploader(img_w, img_h)
+            txrender = TextRenderer(fb_w, fb_h)
+
+            def draw_text(s: str, x: int, y: int, color=(0, 1, 0)):
+                txrender(s, x + 1, y + 1, 1, (0, 0, 0))
+                txrender(s, x, y, 1, color)
+
+            Notice = collections.namedtuple(
+                "Notice", "text expiry color", defaults=[(0, 1, 0)]
+            )
+            notification: collections.deque[Notice] = collections.deque()
+
+            def notify(text, color=(0, 1, 0)):
+                notification.append(Notice(text, time.time() + 3, color))
+
+            frame_buffer = LatestFrameBuffer()
+            stop_event = threading.Event()
+            disconnect_event = threading.Event()
+            worker_thread = threading.Thread(
+                target=camera_worker,
+                args=(cap, (img_h, img_w), frame_buffer, stop_event, disconnect_event),
+                daemon=True,
+            )
+            worker_thread.start()
+
+            last_frame_id = 0
+            last_frame_at = time.time()
+            disconnect_notified = False
+
+            # 文字の背景透過のためにアルファブレンドを有効化
+            glEnable(GL_BLEND)
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+
             while not glfw.window_should_close(self.window):
                 glfw.poll_events()
-                # impl.process_inputs()
-
-                # imgui.new_frame()
-                # imgui.begin("Debug Info")
-                # imgui.text(f"FPS: {imgui.get_io().framerate:.1f}")
-                # imgui.text(f"Mouse: {imgui.get_io().mouse_pos.x:.0f}, {imgui.get_io().mouse_pos.y:.0f}")
-                # imgui.text(f"Window: {imgui.get_io().display_size.x:.0f} x {imgui.get_io().display_size.y:.0f}")
-                # imgui.text(f"camera: {img_w:d} x {img_h:d}")
-                # imgui.end()
 
                 frame, last_frame_id = frame_buffer.get_if_updated(last_frame_id)
                 if frame is not None:
+                    last_frame_at = time.time()
                     uploader.update(frame)
                     if self.copy:
                         self.copy = False
-                        im = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                        pim = Image.fromarray(im)
-                        pyperclipimg.copy(pim)
-                        del pim, im
-                        notification.append(
-                            Notice("Frame has been copied.", time.time() + 3)
-                        )
+                        try:
+                            im = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                            pyperclipimg.copy(Image.fromarray(im))
+                        except Exception:  # noqa: BLE001
+                            notify("Copy failed.", (1, 0.8, 0))
+                        else:
+                            notify("Frame has been copied.")
                     if self.capture:
                         self.capture = False
-                        name = f"{int(time.time())}.jpg"
-                        cv2.imwrite(name, frame)
-                        notification.append(Notice(f"{name} saved.", time.time() + 3))
+                        stamp = int(time.time() * 1000)
+                        name = f"{stamp}.jpg"
+                        while os.path.exists(name):
+                            stamp += 1
+                            name = f"{stamp}.jpg"
+                        try:
+                            saved = cv2.imwrite(name, frame)
+                        except Exception:  # noqa: BLE001
+                            saved = False
+                        if saved:
+                            notify(f"{name} saved.")
+                        else:
+                            notify("Save failed.", (1, 0.8, 0))
+
+                # カメラ切断の検知（読み取り失敗の継続、または
+                # cap.read()が戻らずフレームが止まった場合）
+                if not disconnect_notified and (
+                    disconnect_event.is_set() or time.time() - last_frame_at > 3
+                ):
+                    disconnect_notified = True
+                    notification.append(
+                        Notice(
+                            "Camera disconnected.",
+                            float("inf"),
+                            (1, 0.2, 0.2),
+                        )
+                    )
+                if disconnect_notified:
+                    # 切断中のコピー・保存要求は残さない。
+                    self.copy = False
+                    self.capture = False
 
                 glClear(GL_COLOR_BUFFER_BIT)
                 quad.draw(uploader.tex_id, self.mirror_enabled)
@@ -780,27 +858,29 @@ class App:
                     fb_h - 64,
                 )
                 for i, item in enumerate(notification):
-                    draw_text(item.text, 16, 16 + i * 24)
-
-                # imguiのレンダリング
-                # imgui.render()
-                # impl.render(imgui.get_draw_data())
+                    draw_text(item.text, 16, 16 + i * 24, item.color)
 
                 glfw.swap_buffers(self.window)
 
                 now = time.time()
-                while notification and now >= notification[0].expiry:
-                    notification.popleft()
-
+                notification = collections.deque(
+                    item for item in notification if now < item.expiry
+                )
         finally:
-            stop_event.set()
-            worker_thread.join(timeout=2.0)
-            uploader.release()
-            quad.release()
-            txrender.release()
+            if stop_event is not None:
+                stop_event.set()
+            if worker_thread is not None:
+                worker_thread.join(timeout=2.0)
+            for obj in (uploader, quad, txrender):
+                if obj is not None:
+                    obj.release()
             glfw.terminate()
-            cap.release()
+            if cap is not None:
+                cap.release()
 
 
 def main():
     App().run()
+
+if __name__ == "__main__":
+    main()
