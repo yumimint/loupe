@@ -3,6 +3,8 @@ name = "cam"
 version = "0.1.0"
 description = "Webカメラ映像をOpenGLで全画面表示するビューアー"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "yumimint", email = "82876715+yumimint@users.noreply.github.com" }
 ]

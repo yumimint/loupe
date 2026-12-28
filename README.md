@@ -54,3 +54,8 @@ Python 3.15 以上が必要です。主な依存ライブラリは次のとお�
 | `src/cam/__init__.py` | 本体（カメラ取得、OpenGL描画、テキスト表示、UI） |
 | `pyproject.toml` | プロジェクト定義と依存関係 |
 | `uv.lock` | 依存関係のロックファイル |
+| `LICENSE` | MITライセンス |
+
+## ライセンス
+
+[MIT License](LICENSE) です。
