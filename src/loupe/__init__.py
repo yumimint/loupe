@@ -41,14 +41,25 @@ def camera_worker(
     expected_shape: tuple[int, int],
     buffer: LatestFrameBuffer,
     stop_event: threading.Event,
+    disconnect_event: threading.Event,
 ) -> None:
-    """別スレッドで継続的にcap.read()を実行し、最新フレームを格納する。"""
+    """別スレッドで継続的にcap.read()を実行し、最新フレームを格納する。
+
+    読み取り失敗が続いたらカメラ切断とみなし、disconnect_eventを
+    セットして終了する（一時的な失敗では切断扱いにしない）。
+    """
+    failures = 0
     while not stop_event.is_set():
         ret, frame = cap.read()
-        if not ret or frame is None or frame.size == 0:
+        if not ret or frame is None or frame.size == 0 or frame.shape[:2] != expected_shape:
+            failures += 1
+            if failures >= 30:
+                disconnect_event.set()
+                return
+            # 切断時に高速ループでCPUを回し続けないようにする。
+            stop_event.wait(0.1)
             continue
-        if frame.shape[:2] != expected_shape:
-            continue
+        failures = 0
         buffer.push(frame)
 
 
@@ -715,23 +726,28 @@ class App:
         uploader = FastCoreTextureUploader(img_w, img_h)
         txrender = TextRenderer(fb_w, fb_h)
 
-        def draw_text(s: str, x: int, y: int):
+        def draw_text(s: str, x: int, y: int, color=(0, 1, 0)):
             txrender(s, x + 1, y + 1, 1, (0, 0, 0))
-            txrender(s, x, y, 1, (0, 1, 0))
+            txrender(s, x, y, 1, color)
 
-        Notice = collections.namedtuple("Notice", "text expiry")
+        Notice = collections.namedtuple(
+            "Notice", "text expiry color", defaults=[(0, 1, 0)]
+        )
         notification: collections.deque[Notice] = collections.deque()
 
         frame_buffer = LatestFrameBuffer()
         stop_event = threading.Event()
+        disconnect_event = threading.Event()
         worker_thread = threading.Thread(
             target=camera_worker,
-            args=(cap, (img_h, img_w), frame_buffer, stop_event),
+            args=(cap, (img_h, img_w), frame_buffer, stop_event, disconnect_event),
             daemon=True,
         )
         worker_thread.start()
 
         last_frame_id = 0
+        last_frame_at = time.time()
+        disconnect_notified = False
 
         # imgui.create_context()
         # impl = GlfwRenderer(self.window)
@@ -755,6 +771,7 @@ class App:
 
                 frame, last_frame_id = frame_buffer.get_if_updated(last_frame_id)
                 if frame is not None:
+                    last_frame_at = time.time()
                     uploader.update(frame)
                     if self.copy:
                         self.copy = False
@@ -771,6 +788,20 @@ class App:
                         cv2.imwrite(name, frame)
                         notification.append(Notice(f"{name} saved.", time.time() + 3))
 
+                # カメラ切断の検知（読み取り失敗の継続、または
+                # cap.read()が戻らずフレームが止まった場合）
+                if not disconnect_notified and (
+                    disconnect_event.is_set() or time.time() - last_frame_at > 3
+                ):
+                    disconnect_notified = True
+                    notification.append(
+                        Notice(
+                            "Camera disconnected.",
+                            float("inf"),
+                            (1, 0.2, 0.2),
+                        )
+                    )
+
                 glClear(GL_COLOR_BUFFER_BIT)
                 quad.draw(uploader.tex_id, self.mirror_enabled)
 
@@ -780,7 +811,7 @@ class App:
                     fb_h - 64,
                 )
                 for i, item in enumerate(notification):
-                    draw_text(item.text, 16, 16 + i * 24)
+                    draw_text(item.text, 16, 16 + i * 24, item.color)
 
                 # imguiのレンダリング
                 # imgui.render()
@@ -789,8 +820,9 @@ class App:
                 glfw.swap_buffers(self.window)
 
                 now = time.time()
-                while notification and now >= notification[0].expiry:
-                    notification.popleft()
+                notification = collections.deque(
+                    item for item in notification if now < item.expiry
+                )
 
         finally:
             stop_event.set()
