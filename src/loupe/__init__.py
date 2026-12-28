@@ -332,7 +332,11 @@ def choose_camera_and_monitor(
 
     def add_listbox(label_text, labels, initial):
         tk.Label(dialog, text=label_text).pack(anchor="w", padx=12, pady=(12, 4))
-        listbox = tk.Listbox(dialog, width=56, height=min(len(labels), 10))
+        # exportselection=Falseにしないと、片方のリストボックスを
+        # 選択したときにもう片方の選択が解除されてしまう。
+        listbox = tk.Listbox(
+            dialog, width=56, height=min(len(labels), 10), exportselection=False
+        )
         for label in labels:
             listbox.insert(tk.END, label)
         listbox.selection_set(initial)
@@ -358,10 +362,9 @@ def choose_camera_and_monitor(
     result: list[tuple[int, int]] = []
 
     def on_ok(_event=None):
-        camera_selection = camera_listbox.curselection()
-        monitor_selection = monitor_listbox.curselection()
-        if camera_selection and monitor_selection:
-            result.append((camera_selection[0], monitor_selection[0]))
+        camera_selection = camera_listbox.curselection() or (initial_camera,)
+        monitor_selection = monitor_listbox.curselection() or (initial_monitor,)
+        result.append((camera_selection[0], monitor_selection[0]))
         dialog.destroy()
 
     def on_cancel(_event=None):
