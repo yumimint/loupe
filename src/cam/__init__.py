@@ -670,7 +670,14 @@ class App:
             if camera_index is None:
                 return None
             cameras = [
-                CameraInfo(camera_index, f"Camera {camera_index}", None, None, None, cv2.CAP_ANY)
+                CameraInfo(
+                    camera_index,
+                    f"Camera {camera_index}",
+                    None,
+                    None,
+                    None,
+                    cv2.CAP_ANY,
+                )
             ]
 
         while True:
