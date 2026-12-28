@@ -618,6 +618,7 @@ void main() {
 class App:
     title = "loupe"
     mirror_enabled = False
+    show_overlay = True
     copy = False
     capture = False
 
@@ -673,6 +674,9 @@ class App:
 
         if key == glfw.KEY_M and action == glfw.PRESS:
             self.mirror_enabled = not self.mirror_enabled
+
+        if key == glfw.KEY_H and action == glfw.PRESS:
+            self.show_overlay = not self.show_overlay
 
         if key == glfw.KEY_SPACE and action == glfw.PRESS:
             if mods & glfw.MOD_CONTROL:
@@ -852,11 +856,12 @@ class App:
                 glClear(GL_COLOR_BUFFER_BIT)
                 quad.draw(uploader.tex_id, self.mirror_enabled)
 
-                draw_text(
-                    f"{camera_name} {img_w} x {img_h} {last_frame_id}",
-                    16,
-                    fb_h - 64,
-                )
+                if self.show_overlay:
+                    draw_text(
+                        f"{camera_name} {img_w} x {img_h} {last_frame_id}",
+                        16,
+                        fb_h - 64,
+                    )
                 for i, item in enumerate(notification):
                     draw_text(item.text, 16, 16 + i * 24, item.color)
 
