@@ -1,12 +1,15 @@
 import collections
 import ctypes
+import sys
 import threading
+import tkinter as tk
 from tkinter import messagebox, simpledialog
 
 import cv2
 import glfw
 import numpy as np
 import pyperclipimg
+from cv2_enumerate_cameras import CameraInfo, enumerate_cameras
 from OpenGL.GL import *
 from OpenGL.GL import shaders
 from PIL import Image, ImageDraw, ImageFont
@@ -270,13 +273,90 @@ void main() {
 """
 
 
+def list_cameras() -> list[CameraInfo]:
+    """接続されているカメラを列挙する。
+
+    全バックエンドを調べると同じカメラが重複するため、
+    プラットフォームごとの標準バックエンドで列挙し、
+    見つからなければ全バックエンドから重複を除いて返す。
+    """
+    preferred = {
+        "win32": cv2.CAP_MSMF,
+        "darwin": cv2.CAP_AVFOUNDATION,
+    }.get(sys.platform, cv2.CAP_V4L2)
+    try:
+        cameras = enumerate_cameras(preferred)
+    except Exception:  # noqa: BLE001
+        cameras = []
+    if cameras:
+        return cameras
+
+    seen = set()
+    unique = []
+    for camera in enumerate_cameras():
+        key = (camera.vid, camera.pid, camera.name)
+        if key not in seen:
+            seen.add(key)
+            unique.append(camera)
+    return unique
+
+
+def choose_camera(cameras: list[CameraInfo], title: str) -> CameraInfo | None:
+    """カメラ一覧から1つ選ぶダイアログを表示する。キャンセル時はNone。"""
+    root = tk.Tk()
+    root.withdraw()
+    dialog = tk.Toplevel(root)
+    dialog.title(title)
+    dialog.resizable(False, False)
+
+    tk.Label(dialog, text="カメラを選択してください:").pack(
+        anchor="w", padx=12, pady=(12, 4)
+    )
+    listbox = tk.Listbox(dialog, width=56, height=min(len(cameras), 10))
+    for camera in cameras:
+        label = f"{camera.index}: {camera.name}"
+        if camera.vid is not None and camera.pid is not None:
+            label += f" ({camera.vid:04X}:{camera.pid:04X})"
+        listbox.insert(tk.END, label)
+    listbox.selection_set(0)
+    listbox.pack(padx=12, pady=4)
+    listbox.focus_set()
+
+    result: list[CameraInfo] = []
+
+    def on_ok(_event=None):
+        selection = listbox.curselection()
+        if selection:
+            result.append(cameras[selection[0]])
+        dialog.destroy()
+
+    def on_cancel(_event=None):
+        dialog.destroy()
+
+    buttons = tk.Frame(dialog)
+    buttons.pack(pady=(4, 12))
+    tk.Button(buttons, text="OK", width=10, command=on_ok).pack(side="left", padx=4)
+    tk.Button(buttons, text="キャンセル", width=10, command=on_cancel).pack(
+        side="left", padx=4
+    )
+    listbox.bind("<Double-Button-1>", on_ok)
+    dialog.bind("<Return>", on_ok)
+    dialog.bind("<Escape>", on_cancel)
+    dialog.protocol("WM_DELETE_WINDOW", on_cancel)
+    dialog.grab_set()
+    root.wait_window(dialog)
+    root.destroy()
+    return result[0] if result else None
+
+
 def open_camera(
     camera_index: int = 0,
     req_width: int = 1280,
     req_height: int = 720,
+    backend: int = cv2.CAP_ANY,
 ) -> tuple[cv2.VideoCapture, int, int]:
     """カメラを開き、実際に取得できるフレームの (cap, width, height) を返す。"""
-    cap = cv2.VideoCapture(camera_index)
+    cap = cv2.VideoCapture(camera_index, backend)
     if not cap.isOpened():
         raise RuntimeError(f"カメラ（index={camera_index}）を開けませんでした")
 
@@ -572,30 +652,47 @@ class App:
         if key == glfw.KEY_SPACE and action == glfw.PRESS:
             self.copy = True
 
-    def get_cam(self) -> tuple[int, cv2.VideoCapture, int, int] | None:
-        while True:
+    def get_cam(self) -> tuple[CameraInfo, cv2.VideoCapture, int, int] | None:
+        cameras = list_cameras()
+        if not cameras:
+            # 列挙できなかった場合は従来どおり番号を手入力する。
             camera_index = simpledialog.askinteger(
                 title=self.title,
-                prompt="カメラ番号(0～)を入力:",
+                prompt="カメラが見つかりませんでした。カメラ番号(0～)を入力:",
                 minvalue=0,
                 initialvalue=0,
             )
             if camera_index is None:
-                return
+                return None
+            cameras = [
+                CameraInfo(camera_index, f"Camera {camera_index}", None, None, None, cv2.CAP_ANY)
+            ]
+
+        while True:
+            if len(cameras) == 1:
+                camera = cameras[0]
+            else:
+                camera = choose_camera(cameras, self.title)
+                if camera is None:
+                    return None
             try:
-                cap, img_w, img_h = open_camera(camera_index, 1920, 1080)
+                cap, img_w, img_h = open_camera(
+                    camera.index, 1920, 1080, camera.backend
+                )
             except RuntimeError as e:
                 messagebox.showerror(self.title, str(e))
+                if len(cameras) == 1:
+                    return None
                 continue
-            break
-
-        return camera_index, cap, img_w, img_h
+            return camera, cap, img_w, img_h
 
     def main(self):
         cam = self.get_cam()
         if not cam:
             return
-        camera_index, cap, img_w, img_h = cam
+        camera, cap, img_w, img_h = cam
+        # オーバーレイ表示用フォントはASCIIのみ対応
+        camera_name = camera.name.encode("ascii", "ignore").decode().strip()
         self.create_window()
 
         glClearColor(0.08, 0.08, 0.08, 1.0)
@@ -654,7 +751,11 @@ class App:
                 glClear(GL_COLOR_BUFFER_BIT)
                 quad.draw(uploader.tex_id, self.mirror_enabled)
 
-                draw_text(f"cam #{camera_index} {img_w} x {img_h}", 16, fb_h - 64)
+                draw_text(
+                    f"cam #{camera.index} {camera_name} {img_w} x {img_h}",
+                    16,
+                    fb_h - 64,
+                )
 
                 # imguiのレンダリング
                 # imgui.render()
