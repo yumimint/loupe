@@ -1,0 +1,806 @@
+import collections
+import ctypes
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import messagebox, simpledialog
+
+import cv2
+import glfw
+import numpy as np
+import pyperclipimg
+from cv2_enumerate_cameras import CameraInfo, enumerate_cameras
+from OpenGL.GL import *
+from OpenGL.GL import shaders
+from PIL import Image, ImageDraw, ImageFont
+
+
+class LatestFrameBuffer:
+    """スレッドセーフに最新フレームと連番IDを保持するバッファ。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._frame: np.ndarray | None = None
+        self._frame_id: int = 0
+
+    def push(self, frame: np.ndarray) -> None:
+        with self._lock:
+            self._frame = frame
+            self._frame_id += 1
+
+    def get_if_updated(self, last_id: int) -> tuple[np.ndarray | None, int]:
+        with self._lock:
+            if self._frame is None or self._frame_id == last_id:
+                return None, last_id
+            return self._frame, self._frame_id
+
+
+def camera_worker(
+    cap: cv2.VideoCapture,
+    expected_shape: tuple[int, int],
+    buffer: LatestFrameBuffer,
+    stop_event: threading.Event,
+) -> None:
+    """別スレッドで継続的にcap.read()を実行し、最新フレームを格納する。"""
+    while not stop_event.is_set():
+        ret, frame = cap.read()
+        if not ret or frame is None or frame.size == 0:
+            continue
+        if frame.shape[:2] != expected_shape:
+            continue
+        buffer.push(frame)
+
+
+def compute_aspect_viewport(
+    fb_w: int, fb_h: int, img_w: int, img_h: int
+) -> tuple[int, int, int, int]:
+    """アスペクト比を維持したまま中央配置するビューポート (x, y, w, h) を返す。"""
+    if fb_w <= 0 or fb_h <= 0 or img_w <= 0 or img_h <= 0:
+        return 0, 0, max(fb_w, 0), max(fb_h, 0)
+
+    win_aspect = fb_w / fb_h
+    img_aspect = img_w / img_h
+
+    if win_aspect > img_aspect:
+        vp_h = fb_h
+        vp_w = max(1, round(vp_h * img_aspect))
+        vp_x = (fb_w - vp_w) // 2
+        vp_y = 0
+    else:
+        vp_w = fb_w
+        vp_h = max(1, round(vp_w / img_aspect))
+        vp_x = 0
+        vp_y = (fb_h - vp_h) // 2
+
+    return vp_x, vp_y, vp_w, vp_h
+
+
+class FastCoreTextureUploader:
+    """(H, W, 3) uint8 BGR配列をダブルバッファPBOでテクスチャへ転送する。"""
+
+    def __init__(self, width: int, height: int) -> None:
+        self.width = width
+        self.height = height
+        self.byte_size = width * height * 3
+        self.index = 0
+
+        self.tex_id = glGenTextures(1)
+        glBindTexture(GL_TEXTURE_2D, self.tex_id)
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+        glTexImage2D(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGB8,
+            width,
+            height,
+            0,
+            GL_RGB,
+            GL_UNSIGNED_BYTE,
+            None,
+        )
+        glBindTexture(GL_TEXTURE_2D, 0)
+
+        self.pbo_ids = glGenBuffers(2)
+        for pbo_id in self.pbo_ids:
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo_id)
+            glBufferData(GL_PIXEL_UNPACK_BUFFER, self.byte_size, None, GL_STREAM_DRAW)
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0)
+
+    def update(self, img_bgr: np.ndarray) -> None:
+        """毎フレーム呼ばれる更新処理。(H, W, 3) uint8 BGR配列をそのまま転送する。"""
+        if img_bgr.dtype != np.uint8:
+            raise ValueError(f"uint8配列を指定してください（現在: {img_bgr.dtype}）")
+        if img_bgr.shape != (self.height, self.width, 3):
+            raise ValueError(
+                f"({self.height}, {self.width}, 3) を指定してください（現在:"
+                f" {img_bgr.shape}）"
+            )
+
+        # すでにC連続配列ならコピーせずそのままポインタを参照
+        img_contig = (
+            img_bgr if img_bgr.flags["C_CONTIGUOUS"] else np.ascontiguousarray(img_bgr)
+        )
+
+        curr_pbo = self.pbo_ids[self.index]
+        self.index ^= 1
+        next_pbo = self.pbo_ids[self.index]
+
+        glBindTexture(GL_TEXTURE_2D, self.tex_id)
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, curr_pbo)
+        glTexSubImage2D(
+            GL_TEXTURE_2D,
+            0,
+            0,
+            0,
+            self.width,
+            self.height,
+            GL_RGB,
+            GL_UNSIGNED_BYTE,
+            ctypes.c_void_p(0),
+        )
+
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, next_pbo)
+        glBufferData(GL_PIXEL_UNPACK_BUFFER, self.byte_size, None, GL_STREAM_DRAW)
+        ptr = glMapBuffer(GL_PIXEL_UNPACK_BUFFER, GL_WRITE_ONLY)
+        if ptr:
+            ctypes.memmove(ptr, img_contig.ctypes.data, self.byte_size)
+            glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER)
+
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0)
+        glBindTexture(GL_TEXTURE_2D, 0)
+
+    def release(self) -> None:
+        glDeleteBuffers(2, self.pbo_ids)
+        glDeleteTextures([self.tex_id])
+
+
+class FullscreenQuad:
+    """画面全体を覆う2三角形（クアッド）のVAO/VBOを管理する。"""
+
+    def __init__(self) -> None:
+        vs = shaders.compileShader(self.VERTEX_SHADER, GL_VERTEX_SHADER)
+        fs = shaders.compileShader(self.FRAGMENT_SHADER, GL_FRAGMENT_SHADER)
+        self.program = shaders.compileProgram(vs, fs)
+        self.mirror_loc = glGetUniformLocation(self.program, "uMirror")
+        glDeleteShader(vs)
+        glDeleteShader(fs)
+
+        vertices = np.array(
+            [
+                -1.0,
+                -1.0,
+                0.0,
+                0.0,
+                1.0,
+                -1.0,
+                1.0,
+                0.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                -1.0,
+                -1.0,
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                -1.0,
+                1.0,
+                0.0,
+                1.0,
+            ],
+            dtype=np.float32,
+        )
+
+        self.vao = glGenVertexArrays(1)
+        self.vbo = glGenBuffers(1)
+
+        glBindVertexArray(self.vao)
+        glBindBuffer(GL_ARRAY_BUFFER, self.vbo)
+        glBufferData(GL_ARRAY_BUFFER, vertices.nbytes, vertices, GL_STATIC_DRAW)
+
+        stride = 4 * vertices.itemsize
+        glEnableVertexAttribArray(0)
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, stride, ctypes.c_void_p(0))
+
+        glEnableVertexAttribArray(1)
+        glVertexAttribPointer(
+            1,
+            2,
+            GL_FLOAT,
+            GL_FALSE,
+            stride,
+            ctypes.c_void_p(2 * vertices.itemsize),
+        )
+
+        glBindBuffer(GL_ARRAY_BUFFER, 0)
+        glBindVertexArray(0)
+
+    def draw(self, tex_id: int, mirror_enabled: bool) -> None:
+        glUseProgram(self.program)
+        glUniform1i(self.mirror_loc, 1 if mirror_enabled else 0)
+        glActiveTexture(GL_TEXTURE0)
+        glBindTexture(GL_TEXTURE_2D, tex_id)
+        glBindVertexArray(self.vao)
+        glDrawArrays(GL_TRIANGLES, 0, 6)
+        glBindVertexArray(0)
+        glBindTexture(GL_TEXTURE_2D, 0)
+        glUseProgram(0)
+
+    def release(self) -> None:
+        glDeleteBuffers(1, [self.vbo])
+        glDeleteVertexArrays(1, [self.vao])
+        glDeleteProgram(self.program)
+
+    VERTEX_SHADER = """\
+#version 330 core
+layout (location = 0) in vec2 aPos;
+layout (location = 1) in vec2 aTexCoord;
+
+out vec2 vTexCoord;
+
+void main() {
+    gl_Position = vec4(aPos, 0.0, 1.0);
+    vTexCoord = aTexCoord;
+}
+"""
+
+    FRAGMENT_SHADER = """\
+#version 330 core
+in vec2 vTexCoord;
+out vec4 FragColor;
+
+uniform sampler2D uTexture;
+uniform bool uMirror;
+
+void main() {
+    float u = uMirror ? (1.0 - vTexCoord.x) : vTexCoord.x;
+    // NumPy配列（左上原点）に合わせてY軸を反転してサンプリング
+    float v = 1.0 - vTexCoord.y;
+    // OpenCVのBGR順データをフラグメントシェーダでRGB順へ変換
+    vec3 bgr = texture(uTexture, vec2(u, v)).rgb;
+    FragColor = vec4(bgr.bgr, 1.0);
+}
+"""
+
+
+def list_cameras() -> list[CameraInfo]:
+    """接続されているカメラを列挙する。
+
+    全バックエンドを調べると同じカメラが重複するため、
+    プラットフォームごとの標準バックエンドで列挙し、
+    見つからなければ全バックエンドから重複を除いて返す。
+    """
+    preferred = {
+        "win32": cv2.CAP_MSMF,
+        "darwin": cv2.CAP_AVFOUNDATION,
+    }.get(sys.platform, cv2.CAP_V4L2)
+    try:
+        cameras = enumerate_cameras(preferred)
+    except Exception:  # noqa: BLE001
+        cameras = []
+    if cameras:
+        return cameras
+
+    seen = set()
+    unique = []
+    for camera in enumerate_cameras():
+        key = (camera.vid, camera.pid, camera.name)
+        if key not in seen:
+            seen.add(key)
+            unique.append(camera)
+    return unique
+
+
+def choose_camera(cameras: list[CameraInfo], title: str) -> CameraInfo | None:
+    """カメラ一覧から1つ選ぶダイアログを表示する。キャンセル時はNone。"""
+    root = tk.Tk()
+    root.withdraw()
+    dialog = tk.Toplevel(root)
+    dialog.title(title)
+    dialog.resizable(False, False)
+
+    tk.Label(dialog, text="カメラを選択してください:").pack(
+        anchor="w", padx=12, pady=(12, 4)
+    )
+    listbox = tk.Listbox(dialog, width=56, height=min(len(cameras), 10))
+    for camera in cameras:
+        label = f"{camera.index}: {camera.name}"
+        if camera.vid is not None and camera.pid is not None:
+            label += f" ({camera.vid:04X}:{camera.pid:04X})"
+        listbox.insert(tk.END, label)
+    listbox.selection_set(0)
+    listbox.pack(padx=12, pady=4)
+    listbox.focus_set()
+
+    result: list[CameraInfo] = []
+
+    def on_ok(_event=None):
+        selection = listbox.curselection()
+        if selection:
+            result.append(cameras[selection[0]])
+        dialog.destroy()
+
+    def on_cancel(_event=None):
+        dialog.destroy()
+
+    buttons = tk.Frame(dialog)
+    buttons.pack(pady=(4, 12))
+    tk.Button(buttons, text="OK", width=10, command=on_ok).pack(side="left", padx=4)
+    tk.Button(buttons, text="キャンセル", width=10, command=on_cancel).pack(
+        side="left", padx=4
+    )
+    listbox.bind("<Double-Button-1>", on_ok)
+    dialog.bind("<Return>", on_ok)
+    dialog.bind("<Escape>", on_cancel)
+    dialog.protocol("WM_DELETE_WINDOW", on_cancel)
+    dialog.grab_set()
+    root.wait_window(dialog)
+    root.destroy()
+    return result[0] if result else None
+
+
+def open_camera(
+    camera_index: int = 0,
+    req_width: int = 1280,
+    req_height: int = 720,
+    backend: int = cv2.CAP_ANY,
+) -> tuple[cv2.VideoCapture, int, int]:
+    """カメラを開き、実際に取得できるフレームの (cap, width, height) を返す。"""
+    cap = cv2.VideoCapture(camera_index, backend)
+    if not cap.isOpened():
+        raise RuntimeError(f"カメラ（index={camera_index}）を開けませんでした")
+
+    # カメラが対応していれば希望解像度を設定
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, req_width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, req_height)
+
+    # 最初の1フレームを読んで実サイズを確定する
+    for _ in range(10):
+        ret, frame = cap.read()
+        if ret and frame is not None and frame.size > 0:
+            h, w = frame.shape[:2]
+            return cap, w, h
+
+    cap.release()
+    raise RuntimeError("カメラから最初のフレームを取得できませんでした")
+
+
+class TextRenderer:
+    def __init__(self, width, height, font_path=None, font_size=32):
+        self.font = self.BitmapFont(font_path, font_size)
+        vs = shaders.compileShader(self.VERTEX_SHADER, GL_VERTEX_SHADER)
+        fs = shaders.compileShader(self.FRAGMENT_SHADER, GL_FRAGMENT_SHADER)
+        self.program = shaders.compileProgram(vs, fs)
+        glDeleteShader(vs)
+        glDeleteShader(fs)
+
+        # 正射影行列（左上を(0,0)、右下を(width, height)とする）
+        proj = np.array(
+            [
+                [2.0 / width, 0.0, 0.0, -1.0],
+                [0.0, -2.0 / height, 0.0, 1.0],
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            dtype=np.float32,
+        )
+
+        glUseProgram(self.program)
+        glUniformMatrix4fv(
+            glGetUniformLocation(self.program, "projection"), 1, GL_TRUE, proj
+        )
+
+        # VAO / VBO セットアップ（1文字＝6頂点×4float）
+        self.vao = glGenVertexArrays(1)
+        self.vbo = glGenBuffers(1)
+        glBindVertexArray(self.vao)
+        glBindBuffer(GL_ARRAY_BUFFER, self.vbo)
+        glBufferData(GL_ARRAY_BUFFER, 6 * 4 * 4, None, GL_DYNAMIC_DRAW)
+        glEnableVertexAttribArray(0)
+        glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 4 * 4, ctypes.c_void_p(0))
+        glBindBuffer(GL_ARRAY_BUFFER, 0)
+        glBindVertexArray(0)
+
+    def render_text(self, text, x, y, scale=1.0, color=(1.0, 1.0, 1.0)):
+        glUseProgram(self.program)
+        glUniform3f(glGetUniformLocation(self.program, "textColor"), *color)
+        glActiveTexture(GL_TEXTURE0)
+        glBindTexture(GL_TEXTURE_2D, self.font.texture_id)
+        glBindVertexArray(self.vao)
+
+        w = self.font.cell_w * scale
+        h = self.font.cell_h * scale
+
+        for ch in text:
+            if ch not in self.font.char_info:
+                continue
+            info = self.font.char_info[ch]
+
+            # 四角形の頂点データ (pos_x, pos_y, tex_u, tex_v)
+            vertices = np.array(
+                [
+                    x,
+                    y + h,
+                    info.u0,
+                    info.v1,
+                    x,
+                    y,
+                    info.u0,
+                    info.v0,
+                    x + w,
+                    y,
+                    info.u1,
+                    info.v0,
+                    x,
+                    y + h,
+                    info.u0,
+                    info.v1,
+                    x + w,
+                    y,
+                    info.u1,
+                    info.v0,
+                    x + w,
+                    y + h,
+                    info.u1,
+                    info.v1,
+                ],
+                dtype=np.float32,
+            )
+
+            glBindBuffer(GL_ARRAY_BUFFER, self.vbo)
+            glBufferSubData(GL_ARRAY_BUFFER, 0, vertices.nbytes, vertices)
+            glDrawArrays(GL_TRIANGLES, 0, 6)
+
+            # 次の文字へX座標を進める
+            x += info.advance * scale
+
+        glBindVertexArray(0)
+        glBindTexture(GL_TEXTURE_2D, 0)
+
+    __call__ = render_text
+
+    def release(self) -> None:
+        glDeleteBuffers(1, [self.vbo])
+        glDeleteVertexArrays(1, [self.vao])
+        glDeleteProgram(self.program)
+        self.font.release()
+
+    class BitmapFont:
+        def __init__(self, font_path=None, font_size=32):
+            self.font_size = font_size
+            # フォント読み込み（指定がなければPillowのデフォルトフォントを使用）
+            if font_path:
+                font = ImageFont.truetype(font_path, font_size)
+            else:
+                font = ImageFont.load_default(size=font_size)
+
+            # ASCII 32(' ') 〜 126('~') を対象にする
+            self.chars = [chr(i) for i in range(32, 127)]
+            cols = 16
+            rows = (len(self.chars) + cols - 1) // cols
+
+            # 1文字あたりのセルサイズ（余白込み）
+            self.cell_w = font_size
+            self.cell_h = int(font_size * 1.4)
+            atlas_w = cols * self.cell_w
+            atlas_h = rows * self.cell_h
+
+            # グレースケール画像('L')に全文字を描画
+            img = Image.new("L", (atlas_w, atlas_h), 0)
+            draw = ImageDraw.Draw(img)
+            self.char_info = {}
+
+            for idx, ch in enumerate(self.chars):
+                col = idx % cols
+                row = idx // cols
+                x = col * self.cell_w
+                y = row * self.cell_h
+
+                draw.text((x, y), ch, font=font, fill=255)
+                # 文字の実際の幅（プロポーショナルフォント対応）
+                advance = font.getlength(ch)
+
+                self.char_info[ch] = self.CharInfo(
+                    x / atlas_w,
+                    y / atlas_h,
+                    (x + self.cell_w) / atlas_w,
+                    (y + self.cell_h) / atlas_h,
+                    advance,
+                )
+
+            # OpenGLテクスチャ作成
+            img_data = np.array(img, dtype=np.uint8)
+            self.texture_id = glGenTextures(1)
+            glBindTexture(GL_TEXTURE_2D, self.texture_id)
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+            glTexImage2D(
+                GL_TEXTURE_2D,
+                0,
+                GL_RED,
+                atlas_w,
+                atlas_h,
+                0,
+                GL_RED,
+                GL_UNSIGNED_BYTE,
+                img_data,
+            )
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+
+        def release(self) -> None:
+            glDeleteTextures([self.texture_id])
+
+        CharInfo = collections.namedtuple("CharInfo", "u0 v0 u1 v1 advance")
+
+    VERTEX_SHADER = """\
+#version 330 core
+layout (location = 0) in vec4 vertex; // <vec2 pos, vec2 tex>
+out vec2 TexCoords;
+uniform mat4 projection;
+
+void main() {
+    gl_Position = projection * vec4(vertex.xy, 0.0, 1.0);
+    TexCoords = vertex.zw;
+}
+"""
+
+    FRAGMENT_SHADER = """\
+#version 330 core
+in vec2 TexCoords;
+out vec4 color;
+uniform sampler2D text;
+uniform vec3 textColor;
+
+void main() {
+    // Rチャンネルをアルファ値として使用
+    float alpha = texture(text, TexCoords).r;
+    color = vec4(textColor, alpha);
+}
+"""
+
+
+class App:
+    title = "loupe"
+    mirror_enabled = False
+    copy = False
+    capture = False
+
+    def run(self):
+        try:
+            self.main()
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror(self.title, str(e))
+
+    def create_window(self):
+        if not glfw.init():
+            raise RuntimeError("GLFWの初期化に失敗しました")
+
+        monitors = glfw.get_monitors()
+        monitor_index = 0
+        if len(monitors) > 1:
+            last = len(monitors) - 1
+            monitor_index = (
+                simpledialog.askinteger(
+                    title=self.title,
+                    prompt=f"モニタ番号(0～{last})を入力:",
+                    minvalue=0,
+                    maxvalue=last,
+                    initialvalue=0,
+                )
+                or 0
+            )
+
+        monitor = monitors[monitor_index]
+        # monitor = glfw.get_primary_monitor()
+
+        glfw.window_hint(glfw.DECORATED, glfw.FALSE)
+        glfw.window_hint(glfw.RESIZABLE, glfw.FALSE)
+        glfw.window_hint(glfw.CONTEXT_VERSION_MAJOR, 3)
+        glfw.window_hint(glfw.CONTEXT_VERSION_MINOR, 3)
+        glfw.window_hint(glfw.OPENGL_PROFILE, glfw.OPENGL_CORE_PROFILE)
+        glfw.window_hint(glfw.OPENGL_FORWARD_COMPAT, True)
+
+        mode = glfw.get_video_mode(monitor)
+        xpos, ypos = glfw.get_monitor_pos(monitor)
+
+        window = glfw.create_window(
+            mode.size.width,
+            mode.size.height,
+            self.title,
+            None,
+            None,
+        )
+        if not window:
+            glfw.terminate()
+            raise RuntimeError("ウィンドウの作成に失敗しました")
+
+        glfw.set_window_pos(window, xpos, ypos)
+
+        glfw.make_context_current(window)
+        glfw.swap_interval(1)
+        glfw.set_key_callback(window, self.on_key)
+        glfw.set_input_mode(window, glfw.CURSOR, glfw.CURSOR_HIDDEN)
+
+        self.window = window
+        return window
+
+    def on_key(
+        self,
+        win: ctypes._Pointer[glfw._GLFWwindow],
+        key: int,
+        _scancode: int,
+        action: int,
+        mods: int,
+    ) -> None:
+        if key == glfw.KEY_ESCAPE and action == glfw.PRESS:
+            glfw.set_window_should_close(win, True)
+
+        if key == glfw.KEY_M and action == glfw.PRESS:
+            self.mirror_enabled = not self.mirror_enabled
+
+        if key == glfw.KEY_SPACE and action == glfw.PRESS:
+            if mods & glfw.MOD_CONTROL:
+                self.capture = True
+            else:
+                self.copy = True
+
+    def get_cam(self) -> tuple[CameraInfo, cv2.VideoCapture, int, int] | None:
+        cameras = list_cameras()
+        if not cameras:
+            # 列挙できなかった場合は従来どおり番号を手入力する。
+            camera_index = simpledialog.askinteger(
+                title=self.title,
+                prompt="カメラが見つかりませんでした。カメラ番号(0～)を入力:",
+                minvalue=0,
+                initialvalue=0,
+            )
+            if camera_index is None:
+                return None
+            cameras = [
+                CameraInfo(
+                    camera_index,
+                    f"Camera {camera_index}",
+                    None,
+                    None,
+                    None,
+                    cv2.CAP_ANY,
+                )
+            ]
+
+        while True:
+            if len(cameras) == 1:
+                camera = cameras[0]
+            else:
+                camera = choose_camera(cameras, self.title)
+                if camera is None:
+                    return None
+            try:
+                cap, img_w, img_h = open_camera(
+                    camera.index, 1920, 1080, camera.backend
+                )
+            except RuntimeError as e:
+                messagebox.showerror(self.title, str(e))
+                if len(cameras) == 1:
+                    return None
+                continue
+            return camera, cap, img_w, img_h
+
+    def main(self):
+        cam = self.get_cam()
+        if not cam:
+            return
+        camera, cap, img_w, img_h = cam
+        # オーバーレイ表示用フォントはASCIIのみ対応
+        camera_name = camera.name.encode("ascii", "ignore").decode().strip()
+        self.create_window()
+
+        glClearColor(0.08, 0.08, 0.08, 1.0)
+        fb_w, fb_h = glfw.get_framebuffer_size(self.window)
+        glViewport(*compute_aspect_viewport(fb_w, fb_h, img_w, img_h))
+
+        quad = FullscreenQuad()
+        uploader = FastCoreTextureUploader(img_w, img_h)
+        txrender = TextRenderer(fb_w, fb_h)
+
+        def draw_text(s: str, x: int, y: int):
+            txrender(s, x + 1, y + 1, 1, (0, 0, 0))
+            txrender(s, x, y, 1, (0, 1, 0))
+
+        Notice = collections.namedtuple("Notice", "text expiry")
+        notification: collections.deque[Notice] = collections.deque()
+
+        frame_buffer = LatestFrameBuffer()
+        stop_event = threading.Event()
+        worker_thread = threading.Thread(
+            target=camera_worker,
+            args=(cap, (img_h, img_w), frame_buffer, stop_event),
+            daemon=True,
+        )
+        worker_thread.start()
+
+        last_frame_id = 0
+
+        # imgui.create_context()
+        # impl = GlfwRenderer(self.window)
+
+        # 文字の背景透過のためにアルファブレンドを有効化
+        glEnable(GL_BLEND)
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+
+        try:
+            while not glfw.window_should_close(self.window):
+                glfw.poll_events()
+                # impl.process_inputs()
+
+                # imgui.new_frame()
+                # imgui.begin("Debug Info")
+                # imgui.text(f"FPS: {imgui.get_io().framerate:.1f}")
+                # imgui.text(f"Mouse: {imgui.get_io().mouse_pos.x:.0f}, {imgui.get_io().mouse_pos.y:.0f}")
+                # imgui.text(f"Window: {imgui.get_io().display_size.x:.0f} x {imgui.get_io().display_size.y:.0f}")
+                # imgui.text(f"camera: {img_w:d} x {img_h:d}")
+                # imgui.end()
+
+                frame, last_frame_id = frame_buffer.get_if_updated(last_frame_id)
+                if frame is not None:
+                    uploader.update(frame)
+                    if self.copy:
+                        self.copy = False
+                        im = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                        pim = Image.fromarray(im)
+                        pyperclipimg.copy(pim)
+                        del pim, im
+                        notification.append(
+                            Notice("Frame has been copied.", time.time() + 3)
+                        )
+                    if self.capture:
+                        self.capture = False
+                        name = f"{int(time.time())}.jpg"
+                        cv2.imwrite(name, frame)
+                        notification.append(Notice(f"{name} saved.", time.time() + 3))
+
+                glClear(GL_COLOR_BUFFER_BIT)
+                quad.draw(uploader.tex_id, self.mirror_enabled)
+
+                draw_text(
+                    f"{camera_name} {img_w} x {img_h} {last_frame_id}",
+                    16,
+                    fb_h - 64,
+                )
+                for i, item in enumerate(notification):
+                    draw_text(item.text, 16, 16 + i * 24)
+
+                # imguiのレンダリング
+                # imgui.render()
+                # impl.render(imgui.get_draw_data())
+
+                glfw.swap_buffers(self.window)
+
+                now = time.time()
+                while notification and now >= notification[0].expiry:
+                    notification.popleft()
+
+        finally:
+            stop_event.set()
+            worker_thread.join(timeout=2.0)
+            uploader.release()
+            quad.release()
+            txrender.release()
+            glfw.terminate()
+            cap.release()
+
+
+def main():
+    App().run()

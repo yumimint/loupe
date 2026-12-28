@@ -1,5 +1,5 @@
 [project]
-name = "cam"
+name = "loupe"
 version = "0.1.0"
 description = "Webカメラ映像をOpenGLで全画面表示するビューアー"
 readme = "README.md"
@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.gui-scripts]
-cam = "cam:main"
+loupe = "loupe:main"
 
 [build-system]
 requires = ["uv_build>=0.13.7,<0.14.0"]
