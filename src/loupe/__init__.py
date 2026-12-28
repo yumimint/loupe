@@ -51,7 +51,12 @@ def camera_worker(
     failures = 0
     while not stop_event.is_set():
         ret, frame = cap.read()
-        if not ret or frame is None or frame.size == 0 or frame.shape[:2] != expected_shape:
+        if (
+            not ret
+            or frame is None
+            or frame.size == 0
+            or frame.shape[:2] != expected_shape
+        ):
             failures += 1
             if failures >= 30:
                 disconnect_event.set()
@@ -385,6 +390,7 @@ def choose_camera_and_monitor(
     root.wait_window(dialog)
     root.destroy()
     return result[0] if result else None
+
 
 def open_camera(
     camera_index: int = 0,
@@ -869,3 +875,6 @@ class App:
 
 def main():
     App().run()
+
+if __name__ == "__main__":
+    main()
