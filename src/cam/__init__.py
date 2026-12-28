@@ -665,7 +665,14 @@ class App:
             if camera_index is None:
                 return None
             cameras = [
-                CameraInfo(camera_index, f"Camera {camera_index}", None, None, None, cv2.CAP_ANY)
+                CameraInfo(
+                    camera_index,
+                    f"Camera {camera_index}",
+                    None,
+                    None,
+                    None,
+                    cv2.CAP_ANY,
+                )
             ]
 
         while True:
@@ -752,7 +759,7 @@ class App:
                 quad.draw(uploader.tex_id, self.mirror_enabled)
 
                 draw_text(
-                    f"cam #{camera.index} {camera_name} {img_w} x {img_h}",
+                    f"cam #{camera_index} {img_w} x {img_h} {last_frame_id}",
                     16,
                     fb_h - 64,
                 )
