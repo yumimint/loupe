@@ -313,45 +313,68 @@ def list_cameras() -> list[CameraInfo]:
     return unique
 
 
-def choose_camera(cameras: list[CameraInfo], title: str) -> CameraInfo | None:
-    """カメラ一覧から1つ選ぶダイアログを表示する。キャンセル時はNone。"""
+def choose_camera_and_monitor(
+    cameras: list[CameraInfo],
+    monitor_labels: list[str],
+    title: str,
+    initial_camera: int = 0,
+    initial_monitor: int = 0,
+) -> tuple[int, int] | None:
+    """カメラとモニタを選ぶダイアログを表示する。
+
+    戻り値は (カメラの添字, モニタの添字)。キャンセル時はNone。
+    """
     root = tk.Tk()
     root.withdraw()
     dialog = tk.Toplevel(root)
     dialog.title(title)
     dialog.resizable(False, False)
 
-    tk.Label(dialog, text="カメラを選択してください:").pack(
-        anchor="w", padx=12, pady=(12, 4)
-    )
-    listbox = tk.Listbox(dialog, width=56, height=min(len(cameras), 10))
+    def add_listbox(label_text, labels, initial):
+        tk.Label(dialog, text=label_text).pack(anchor="w", padx=12, pady=(12, 4))
+        listbox = tk.Listbox(dialog, width=56, height=min(len(labels), 10))
+        for label in labels:
+            listbox.insert(tk.END, label)
+        listbox.selection_set(initial)
+        listbox.see(initial)
+        listbox.pack(padx=12, pady=4)
+        return listbox
+
+    camera_labels = []
     for camera in cameras:
         label = f"{camera.index}: {camera.name}"
         if camera.vid is not None and camera.pid is not None:
             label += f" ({camera.vid:04X}:{camera.pid:04X})"
-        listbox.insert(tk.END, label)
-    listbox.selection_set(0)
-    listbox.pack(padx=12, pady=4)
-    listbox.focus_set()
+        camera_labels.append(label)
 
-    result: list[CameraInfo] = []
+    camera_listbox = add_listbox(
+        "カメラを選択してください:", camera_labels, initial_camera
+    )
+    monitor_listbox = add_listbox(
+        "モニタを選択してください:", monitor_labels, initial_monitor
+    )
+    camera_listbox.focus_set()
+
+    result: list[tuple[int, int]] = []
 
     def on_ok(_event=None):
-        selection = listbox.curselection()
-        if selection:
-            result.append(cameras[selection[0]])
+        camera_selection = camera_listbox.curselection()
+        monitor_selection = monitor_listbox.curselection()
+        if camera_selection and monitor_selection:
+            result.append((camera_selection[0], monitor_selection[0]))
         dialog.destroy()
 
     def on_cancel(_event=None):
         dialog.destroy()
 
     buttons = tk.Frame(dialog)
-    buttons.pack(pady=(4, 12))
+    buttons.pack(pady=(12, 12))
     tk.Button(buttons, text="OK", width=10, command=on_ok).pack(side="left", padx=4)
     tk.Button(buttons, text="キャンセル", width=10, command=on_cancel).pack(
         side="left", padx=4
     )
-    listbox.bind("<Double-Button-1>", on_ok)
+    camera_listbox.bind("<Double-Button-1>", on_ok)
+    monitor_listbox.bind("<Double-Button-1>", on_ok)
     dialog.bind("<Return>", on_ok)
     dialog.bind("<Escape>", on_cancel)
     dialog.protocol("WM_DELETE_WINDOW", on_cancel)
@@ -359,7 +382,6 @@ def choose_camera(cameras: list[CameraInfo], title: str) -> CameraInfo | None:
     root.wait_window(dialog)
     root.destroy()
     return result[0] if result else None
-
 
 def open_camera(
     camera_index: int = 0,
@@ -595,27 +617,7 @@ class App:
         except Exception as e:  # noqa: BLE001
             messagebox.showerror(self.title, str(e))
 
-    def create_window(self):
-        if not glfw.init():
-            raise RuntimeError("GLFWの初期化に失敗しました")
-
-        monitors = glfw.get_monitors()
-        monitor_index = 0
-        if len(monitors) > 1:
-            last = len(monitors) - 1
-            monitor_index = (
-                simpledialog.askinteger(
-                    title=self.title,
-                    prompt=f"モニタ番号(0～{last})を入力:",
-                    minvalue=0,
-                    maxvalue=last,
-                    initialvalue=0,
-                )
-                or 0
-            )
-
-        monitor = monitors[monitor_index]
-        # monitor = glfw.get_primary_monitor()
+    def create_window(self, monitor):
 
         glfw.window_hint(glfw.DECORATED, glfw.FALSE)
         glfw.window_hint(glfw.RESIZABLE, glfw.FALSE)
@@ -668,7 +670,9 @@ class App:
             else:
                 self.copy = True
 
-    def get_cam(self) -> tuple[CameraInfo, cv2.VideoCapture, int, int] | None:
+    def get_cam_and_monitor(
+        self, monitors
+    ) -> tuple[CameraInfo, cv2.VideoCapture, int, int, object] | None:
         cameras = list_cameras()
         if not cameras:
             # 列挙できなかった場合は従来どおり番号を手入力する。
@@ -691,32 +695,58 @@ class App:
                 )
             ]
 
+        monitor_labels = []
+        for i, monitor in enumerate(monitors):
+            name = glfw.get_monitor_name(monitor)
+            if isinstance(name, bytes):
+                name = name.decode(errors="replace")
+            mode = glfw.get_video_mode(monitor)
+            xpos, ypos = glfw.get_monitor_pos(monitor)
+            monitor_labels.append(
+                f"{i}: {name} {mode.size.width} x {mode.size.height} @ ({xpos}, {ypos})"
+            )
+
+        camera_choice = 0
+        monitor_choice = 0
         while True:
-            if len(cameras) == 1:
-                camera = cameras[0]
-            else:
-                camera = choose_camera(cameras, self.title)
-                if camera is None:
+            if len(cameras) > 1 or len(monitors) > 1:
+                selection = choose_camera_and_monitor(
+                    cameras,
+                    monitor_labels,
+                    self.title,
+                    camera_choice,
+                    monitor_choice,
+                )
+                if selection is None:
                     return None
+                camera_choice, monitor_choice = selection
+            camera = cameras[camera_choice]
             try:
                 cap, img_w, img_h = open_camera(
                     camera.index, 1920, 1080, camera.backend
                 )
             except RuntimeError as e:
                 messagebox.showerror(self.title, str(e))
-                if len(cameras) == 1:
+                if len(cameras) == 1 and len(monitors) == 1:
                     return None
                 continue
-            return camera, cap, img_w, img_h
+            return camera, cap, img_w, img_h, monitors[monitor_choice]
 
     def main(self):
-        cam = self.get_cam()
-        if not cam:
+        if not glfw.init():
+            raise RuntimeError("GLFWの初期化に失敗しました")
+        selection = self.get_cam_and_monitor(glfw.get_monitors())
+        if not selection:
+            glfw.terminate()
             return
-        camera, cap, img_w, img_h = cam
+        camera, cap, img_w, img_h, monitor = selection
         # オーバーレイ表示用フォントはASCIIのみ対応
         camera_name = camera.name.encode("ascii", "ignore").decode().strip()
-        self.create_window()
+        try:
+            self.create_window(monitor)
+        except Exception:
+            cap.release()
+            raise
 
         glClearColor(0.08, 0.08, 0.08, 1.0)
         fb_w, fb_h = glfw.get_framebuffer_size(self.window)
