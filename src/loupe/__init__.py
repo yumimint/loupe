@@ -186,6 +186,8 @@ class FullscreenQuad:
         fs = shaders.compileShader(self.FRAGMENT_SHADER, GL_FRAGMENT_SHADER)
         self.program = shaders.compileProgram(vs, fs)
         self.mirror_loc = glGetUniformLocation(self.program, "uMirror")
+        self.zoom_loc = glGetUniformLocation(self.program, "uZoom")
+        self.contrast_loc = glGetUniformLocation(self.program, "uContrast")
         glDeleteShader(vs)
         glDeleteShader(fs)
 
@@ -243,9 +245,17 @@ class FullscreenQuad:
         glBindBuffer(GL_ARRAY_BUFFER, 0)
         glBindVertexArray(0)
 
-    def draw(self, tex_id: int, mirror_enabled: bool) -> None:
+    def draw(
+        self,
+        tex_id: int,
+        mirror_enabled: bool,
+        zoom: float = 1.0,
+        contrast: float = 1.0,
+    ) -> None:
         glUseProgram(self.program)
         glUniform1i(self.mirror_loc, 1 if mirror_enabled else 0)
+        glUniform1f(self.zoom_loc, zoom)
+        glUniform1f(self.contrast_loc, contrast)
         glActiveTexture(GL_TEXTURE0)
         glBindTexture(GL_TEXTURE_2D, tex_id)
         glBindVertexArray(self.vao)
@@ -279,14 +289,20 @@ out vec4 FragColor;
 
 uniform sampler2D uTexture;
 uniform bool uMirror;
+uniform float uZoom;
+uniform float uContrast;
 
 void main() {
-    float u = uMirror ? (1.0 - vTexCoord.x) : vTexCoord.x;
+    // 中心を基準にズームする（uZoom=2.0で中央50%領域を拡大）。
+    vec2 coord = 0.5 + (vTexCoord - 0.5) / uZoom;
+    float u = uMirror ? (1.0 - coord.x) : coord.x;
     // NumPy配列（左上原点）に合わせてY軸を反転してサンプリング
-    float v = 1.0 - vTexCoord.y;
+    float v = 1.0 - coord.y;
     // OpenCVのBGR順データをフラグメントシェーダでRGB順へ変換
-    vec3 bgr = texture(uTexture, vec2(u, v)).rgb;
-    FragColor = vec4(bgr.bgr, 1.0);
+    vec3 rgb = texture(uTexture, vec2(u, v)).rgb.bgr;
+    // 0.5を基準にコントラストを調整する（uContrast=1.0で無効）。
+    rgb = clamp((rgb - 0.5) * uContrast + 0.5, 0.0, 1.0);
+    FragColor = vec4(rgb, 1.0);
 }
 """
 
@@ -621,6 +637,14 @@ class App:
     show_overlay = True
     copy = False
     capture = False
+    # はんだ作業プリセット（Sキー）: 中央50%ズーム＋コントラスト強調。
+    solder_preset = False
+    # フリーズ表示（Fキー）: 押した時点のフレームを保持する。
+    # プリセットとは独立に切り替えられる（作業中はライブ映像も要るため）。
+    frozen = False
+
+    SOLDER_ZOOM = 2.0
+    SOLDER_CONTRAST = 1.4
 
     def run(self):
         try:
@@ -677,6 +701,12 @@ class App:
 
         if key == glfw.KEY_H and action == glfw.PRESS:
             self.show_overlay = not self.show_overlay
+
+        if key == glfw.KEY_S and action == glfw.PRESS:
+            self.solder_preset = not self.solder_preset
+
+        if key == glfw.KEY_F and action == glfw.PRESS:
+            self.frozen = not self.frozen
 
         if key == glfw.KEY_SPACE and action == glfw.PRESS:
             if mods & glfw.MOD_CONTROL:
@@ -798,6 +828,9 @@ class App:
             last_frame_id = 0
             last_frame_at = time.time()
             disconnect_notified = False
+            displayed_frame = None
+            prev_solder_preset = False
+            prev_frozen = False
 
             # 文字の背景透過のためにアルファブレンドを有効化
             glEnable(GL_BLEND)
@@ -806,14 +839,32 @@ class App:
             while not glfw.window_should_close(self.window):
                 glfw.poll_events()
 
+                if self.solder_preset != prev_solder_preset:
+                    prev_solder_preset = self.solder_preset
+                    notify(
+                        "Solder preset ON (zoom x2, contrast)."
+                        if self.solder_preset
+                        else "Solder preset OFF."
+                    )
+                if self.frozen != prev_frozen:
+                    prev_frozen = self.frozen
+                    notify("Frozen." if self.frozen else "Live.")
+
                 frame, last_frame_id = frame_buffer.get_if_updated(last_frame_id)
                 if frame is not None:
                     last_frame_at = time.time()
-                    uploader.update(frame)
+                    if not self.frozen:
+                        # フリーズ中はテクスチャを更新せず、押した時点の
+                        # フレームを表示し続ける。フレームの消費自体は
+                        # 続けるので、解除時は最新フレームへすぐ戻る。
+                        displayed_frame = frame
+                        uploader.update(frame)
+                if displayed_frame is not None and (self.copy or self.capture):
+                    # フリーズ中は表示中の（凍結した）フレームを対象にする。
                     if self.copy:
                         self.copy = False
                         try:
-                            im = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                            im = cv2.cvtColor(displayed_frame, cv2.COLOR_BGR2RGB)
                             pyperclipimg.copy(Image.fromarray(im))
                         except Exception:  # noqa: BLE001
                             notify("Copy failed.", (1, 0.8, 0))
@@ -827,7 +878,7 @@ class App:
                             stamp += 1
                             name = f"{stamp}.jpg"
                         try:
-                            saved = cv2.imwrite(name, frame)
+                            saved = cv2.imwrite(name, displayed_frame)
                         except Exception:  # noqa: BLE001
                             saved = False
                         if saved:
@@ -854,8 +905,24 @@ class App:
                     self.capture = False
 
                 glClear(GL_COLOR_BUFFER_BIT)
-                quad.draw(uploader.tex_id, self.mirror_enabled)
+                quad.draw(
+                    uploader.tex_id,
+                    self.mirror_enabled,
+                    zoom=self.SOLDER_ZOOM if self.solder_preset else 1.0,
+                    contrast=self.SOLDER_CONTRAST if self.solder_preset else 1.0,
+                )
 
+                # プリセット／フリーズ状態はオーバーレイ表示の有無に
+                # かかわらず常に見えるようにする。
+                state_labels = []
+                if self.solder_preset:
+                    state_labels.append("SOLDER x2")
+                if self.frozen:
+                    state_labels.append("FROZEN")
+                if state_labels:
+                    draw_text(
+                        "  ".join(state_labels), 16, fb_h - 112, (1, 0.85, 0.2)
+                    )
                 if self.show_overlay:
                     draw_text(
                         f"{camera_name} {img_w} x {img_h} {last_frame_id}",
